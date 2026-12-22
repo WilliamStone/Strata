@@ -132,7 +132,7 @@ the solo path is allowed only if slot 0 belongs to that class. A request whose
 class slots are all busy waits and gives back the global control lines. This
 is the hard-partition baseline: no borrowing, bounded queues, class-captured
 wait entries, weighted service, metrics or cache-tier integration are claimed.
-The estimator can currently change as slot mirrors change while a request
-waits; fixing the class at admission and replacing the estimate with the
-engine work query are the next implementation steps. Do not describe this
+The class is now captured once when the request acquires control; slot-mirror
+changes, yields and retries do not reclassify it. Replacing the conservative
+estimate with the engine work query remains the next implementation step. Do not describe this
 slice as a complete scheduling/cache system or claim a performance gain yet.

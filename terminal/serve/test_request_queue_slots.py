@@ -59,7 +59,18 @@ class SlotPartitionTest(unittest.TestCase):
     def test_default_disabled_keeps_other_classes_slots_available(self):
         self.e.request_queue_policy = RequestQueuePolicy.disabled(4)
         self.e.slot_busy = [False, False, True, True]
-        self.assertIsNotNone(self.e.pick_slot([10000 + i for i in range(10000)]))
+        self.assertIsNotNone(self.e.pick_slot(list(range(10000))))
+
+    def test_class_captured_at_admission_does_not_change_when_mirrors_change(self):
+        import threading
+        prompt = list(range(9000)) + list(range(1000, 2000))
+        captured = self.e._request_queue_class(prompt)
+        cancel = threading.Event()
+        cancel._strata_request_class = captured
+        self.e.slot_held[0] = []                 # the held stream disappears after admission
+        self.assertEqual(self.e._queue_class_for(prompt, cancel), captured)
+        # Still routed to its captured short class, not reclassified as cold bulk work.
+        self.assertEqual(self.e.pick_slot(prompt, queue_class=captured), 0)
 
 
 if __name__ == "__main__":

@@ -2336,6 +2336,8 @@ class StrataEngine:
                 self.slot_claims.add(slot)
                 self.slot_held[slot] = []
                 rq._strata_preslot = slot
+                if self.request_queue_policy.enabled and getattr(rq, "_strata_request_class", None) is None:
+                    rq._strata_request_class = self._request_queue_class(prompt)
                 rq._strata_co = True
                 total += len(prompt)
                 picked.append((slot, prompt))
@@ -2526,6 +2528,11 @@ class StrataEngine:
             self._release_preslot(cancel)
             return
         holding, born = True, self.gen                  # (the engine it now has the control lines of)
+        if (self.request_queue_policy.enabled and getattr(cancel, "_strata_request_class", None) is None):
+            # Capture once at admission: changing slot mirrors, yields and retries must not move a waiting request
+            # into another class.  The value remains an estimate until the engine can report its complete reuse.
+            with self.slot_cv:
+                cancel._strata_request_class = self._request_queue_class(prompt)
         lines_q, sq = self.lines, self.slot_q           # #4451: ... and its queues; a restart makes new ones, and a request
         #                                                 of the old process must never read (or answer on) the new ones
         btrace("ctl acquired")
@@ -2576,7 +2583,7 @@ class StrataEngine:
                     solo = alone and left > 1 and not embeddings and self._inkling_route(prompt) == 0
                 else:
                     solo = (alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt))
-                            and (self._request_queue_class(prompt) is None or 0 in self._request_queue_class(prompt).slots))
+                            and (self._queue_class_for(prompt, cancel) is None or 0 in self._queue_class_for(prompt, cancel).slots))
                 if solo:
                     arrival = None   # a promotion from solo is a continuation
                     if getattr(self, "inkling_engine", False) and self.batch:
@@ -2616,7 +2623,7 @@ class StrataEngine:
                         if (reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
                                 self._shorter_waiting(len(prompt))):
                             with self.slot_cv:          # the slot the part read will wait in
-                                reserved = self.pick_slot(prompt)
+                                reserved = self.pick_slot(prompt, queue_class=self._queue_class_for(prompt, cancel))
                                 if reserved is not None:
                                     self.slot_busy[reserved] = True
                                     self.slot_claims.add(reserved)
@@ -2683,7 +2690,8 @@ class StrataEngine:
                                 raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                             patience = pick_t0 + self.OWN_SLOT_WAIT_S
                             with self.slot_cv:
-                                slot = self.pick_slot(prompt, patience_until=patience)
+                                slot = self.pick_slot(prompt, patience_until=patience,
+                                                      queue_class=self._queue_class_for(prompt, cancel))
                                 if slot is not None:
                                     self.slot_busy[slot] = True
                                     self.slot_claims.add(slot)
@@ -2705,7 +2713,8 @@ class StrataEngine:
                                 self.ctl.release()
                                 holding = False
                             with self.slot_cv:
-                                if self.pick_slot(prompt, patience_until=patience) is None:
+                                if self.pick_slot(prompt, patience_until=patience,
+                                                  queue_class=self._queue_class_for(prompt, cancel)) is None:
                                     if (ENGINE_STALL_S or 0) > 0 and time.monotonic() - admit_since >= ENGINE_STALL_S:
                                         # the stall check of #1317 only watches a request on the control lines; one
                                         # waiting here is covered by looking for a slot nobody owns, and by saying so
@@ -2716,7 +2725,8 @@ class StrataEngine:
                                                   f"for a free slot (busy: {busy}, in use: {sorted(self.slot_claims)}, "
                                                   f"ending: {sorted(self.slot_releasing)}) (issue #1603)", flush=True)
                                     self._reap_orphan_slots()
-                                if self.pick_slot(prompt, patience_until=patience) is None:
+                                if self.pick_slot(prompt, patience_until=patience,
+                                                  queue_class=self._queue_class_for(prompt, cancel)) is None:
                                     wait_remaining = deadline - time.monotonic() if deadline is not None else 1.0
                                     self.slot_cv.wait(timeout=min(1.0, max(0, wait_remaining)))
                             if cancel.is_set():
@@ -3115,7 +3125,12 @@ class StrataEngine:
         reusable = max((self._slot_prefix(b, prompt, agreed) for b in range(self.batch)), default=0)
         return policy.classify(WorkEstimate.from_observed_reuse(len(prompt), reusable))
 
-    def pick_slot(self, prompt: list[int], patience_until: float | None = None) -> int | None:
+    def _queue_class_for(self, prompt: list[int], cancel):
+        """The class captured at admission, else compute the same conservative estimate."""
+        cls = getattr(cancel, "_strata_request_class", None)
+        return cls if cls is not None else self._request_queue_class(prompt)
+
+    def pick_slot(self, prompt: list[int], patience_until: float | None = None, queue_class=None) -> int | None:
         """A free slot for `prompt` (the caller holds slot_cv): the one whose held tokens are the longest start of the
         prompt (the engine then reads only the rest), else an empty one, else the one used longest ago - so the
         conversations other slots hold stay for their next turns.  None: every slot is busy."""
@@ -3129,7 +3144,7 @@ class StrataEngine:
         free = [b for b in self.slot_order if not self.slot_busy[b]]
         if not free:
             return None
-        cls = self._request_queue_class(prompt)
+        cls = queue_class if queue_class is not None else self._request_queue_class(prompt)
         if cls is not None:
             allowed = set(cls.slots)
             free = [b for b in free if b in allowed]
