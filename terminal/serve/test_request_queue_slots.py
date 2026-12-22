@@ -40,6 +40,16 @@ class SlotPartitionTest(unittest.TestCase):
         prompt = list(range(9000)) + list(range(1000))  # 10k input, 9k server-observed reusable
         self.assertEqual(self.e.pick_slot(prompt), 0)
 
+    def test_long_prompt_with_observed_warm_prefix_is_short_work(self):
+        # A 20k-token history is still a small job when the held stream already supplies 18.5k tokens.
+        reusable = list(range(18500))
+        self.e.slot_held[0] = reusable
+        self.e.slot_busy = [False, True, False, False]
+        prompt = reusable + list(range(1500))
+        cls = self.e._request_queue_class(prompt)
+        self.assertEqual(cls.name, "interactive")
+        self.assertEqual(self.e.pick_slot(prompt), 0)
+
     def test_cold_long_request_cannot_consume_short_slots(self):
         self.assertEqual(self.e.pick_slot([10000 + i for i in range(10000)]), 2)
 
