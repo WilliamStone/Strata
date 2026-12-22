@@ -94,3 +94,45 @@ engine restart; retry does not duplicate entries; no policy regression to plain
 `--parallel` when disabled. Then measure latency percentiles and throughput on
 the idle Windows engine; do not claim a speedup before those runs.
 
+
+## Implemented slice (2026-12-23)
+
+`terminal/serve/request_queues.py` is a validated, opt-in startup policy.
+The server reads it from the run config's `request_queues` object after the
+engine has reported its batch slots. Omitted, disabled, or every existing
+config without the key leaves the original scheduler, solo path and
+`STRATA_ADMIT_SHORT_FIRST` behavior unchanged. An enabled invalid config is a
+startup error rather than a silent fallback.
+
+Example:
+
+```json
+"request_queues": {
+  "enabled": true,
+  "metric": "uncached_prompt_tokens",
+  "classes": [
+    {"name": "interactive", "min_work": 0, "max_work": 2048, "slots": [0]},
+    {"name": "bulk", "min_work": 2049, "max_work": null, "slots": [1, 2, 3]}
+  ]
+}
+```
+
+Classes are inclusive integer work ranges partitioning `0..infinity`; every
+physical slot belongs to exactly one class. `uncached_prompt_tokens` is
+`len(prompt) - reusable_prefix`, not the raw prompt length. The present
+server hook estimates the reusable prefix from complete streams held in its
+own slots (`_request_queue_class`). The model records it as an estimate; it
+does not credit checkpoints, parked conversations outside slots, or the SSD
+tier. Work from an active decode is also not included yet. Engine-authoritative
+work reporting is still required for accurate queue assignment with persistent
+cache hits.
+
+When enabled, `pick_slot` considers only free slots owned by the class, and
+the solo path is allowed only if slot 0 belongs to that class. A request whose
+class slots are all busy waits and gives back the global control lines. This
+is the hard-partition baseline: no borrowing, bounded queues, class-captured
+wait entries, weighted service, metrics or cache-tier integration are claimed.
+The estimator can currently change as slot mirrors change while a request
+waits; fixing the class at admission and replacing the estimate with the
+engine work query are the next implementation steps. Do not describe this
+slice as a complete scheduling/cache system or claim a performance gain yet.

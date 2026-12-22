@@ -364,6 +364,7 @@ from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_EN
                             continuation_of, CONTINUE_KEY)
 from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
 from serve import appendlog  # noqa: E402
+from serve.request_queues import QueueConfigError, RequestQueuePolicy, WorkEstimate  # noqa: E402
 from serve.hy4_flash_pictures import Hy4FlashPictures
 from serve import runconfig  # noqa: E402
 from serve import expert_heat  # noqa: E402
@@ -2574,7 +2575,8 @@ class StrataEngine:
                 elif getattr(self, "inkling_engine", False) and self.batch > 1:
                     solo = alone and left > 1 and not embeddings and self._inkling_route(prompt) == 0
                 else:
-                    solo = alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt))
+                    solo = (alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt))
+                            and (self._request_queue_class(prompt) is None or 0 in self._request_queue_class(prompt).slots))
                 if solo:
                     arrival = None   # a promotion from solo is a continuation
                     if getattr(self, "inkling_engine", False) and self.batch:
@@ -3098,6 +3100,21 @@ class StrataEngine:
         "dflash2" (drafting.engine_info), and the check for "dspark" alone silently turned the slot-0 preference off."""
         return bool(getattr(self, "inkling_engine", False) and (getattr(self, "info", None) or {}).get("drafting") in ("dspark", "dflash2"))
 
+    def _request_queue_class(self, prompt: list[int], agreed: dict | None = None):
+        """Observed-reuse estimate for opt-in request queues (caller holds slot_cv).
+
+        This is deliberately labelled an estimate: the server sees only complete
+        streams held in its slots, not engine checkpoints or the persistent SSD
+        tier.  Disabled: None.  Unknown cached work is not credited here.
+        """
+        policy = getattr(self, "request_queue_policy", None)
+        if policy is None or not policy.enabled:
+            return None
+        if agreed is None:
+            agreed = {}
+        reusable = max((self._slot_prefix(b, prompt, agreed) for b in range(self.batch)), default=0)
+        return policy.classify(WorkEstimate.from_observed_reuse(len(prompt), reusable))
+
     def pick_slot(self, prompt: list[int], patience_until: float | None = None) -> int | None:
         """A free slot for `prompt` (the caller holds slot_cv): the one whose held tokens are the longest start of the
         prompt (the engine then reads only the rest), else an empty one, else the one used longest ago - so the
@@ -3112,6 +3129,12 @@ class StrataEngine:
         free = [b for b in self.slot_order if not self.slot_busy[b]]
         if not free:
             return None
+        cls = self._request_queue_class(prompt)
+        if cls is not None:
+            allowed = set(cls.slots)
+            free = [b for b in free if b in allowed]
+            if not free:
+                return None                         # this class waits for one of its own slots
         gs = getattr(self, "slot_gs", 0)
         if gs > 1:
             # pipelined groups of several slots: the engine keeps no idle slot below a busy one as a conversation cache
@@ -5186,6 +5209,8 @@ class Service:
         # unless the request explicitly sets loop_passes.
         self.loop_direct_t1 = False
         self.conv_log = ConvCacheLog()                  # #596: the parked conversations, from the engine's log
+        self.request_queue_policy = RequestQueuePolicy.disabled(max(1, int(getattr(engine, "batch", 0) or 1)))
+        # ^ opt-in request-class slot partition; normally set by serve() from cfg["request_queues"].
         self.config_path = None                         # #564: the run config the web page's Settings view edits
         self.config_lock = threading.Lock()
         # #321: browser pages of these origins may call /v1/* (CORS; "*" = any page - only with an api_key that
@@ -11518,6 +11543,14 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.offline = a.offline
     svc.max_queue = max_queue
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
+    try:
+        queue_batch = max(1, int(getattr(engine, "batch", 0) or 1))
+        svc.request_queue_policy = RequestQueuePolicy.from_mapping(cfg.get("request_queues"), queue_batch)
+    except QueueConfigError as e:
+        raise SystemExit(f"[strata] config request_queues: {e}")
+    if svc.request_queue_policy.enabled:
+        summary = ", ".join(f"{c.name}=" + ",".join(map(str, c.slots)) for c in svc.request_queue_policy.classes)
+        print(f"[strata] request queues (uncached-prompt-token estimate): {summary}", flush=True)
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
         svc.set_family("hy4" if svc.hy4 else "inkling2" if svc.inkling else "ling32" if svc.ling32 else "nemochonk" if svc.nemochonk else "hy4-flash" if svc.model_arch == "hy4-flash"
